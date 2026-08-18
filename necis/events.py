@@ -227,18 +227,38 @@ async def _search_event(
         logger.error("Search click failed for %s–%s: %s", start_str, end_str, e)
         return None
 
-    # Collect all onclick attributes from the page
+    # Collect all onclick attributes from the results — ACROSS EVERY RESULT PAGE.
+    # The results table is paginated (10 rows/page, movePage(N, 10) links in #pageNavi);
+    # during an active swarm a 2-day window can span several pages, and reading only page 1
+    # made every deeper row invisible ("closest NECIS row differs by hours" mis-matches).
+    _COLLECT_JS = """() => {
+        var attrs = [];
+        document.querySelectorAll('[onclick]').forEach(function(el) {
+            var v = el.getAttribute('onclick');
+            if (v) attrs.push(v);
+        });
+        return attrs;
+    }"""
+    _page_re = re.compile(r"movePage\(\s*(\d+)\s*,\s*(\d+)\s*\)")
     try:
-        onclick_texts: list[str] = await browser.page.evaluate(
-            """() => {
-                var attrs = [];
-                document.querySelectorAll('[onclick]').forEach(function(el) {
-                    var v = el.getAttribute('onclick');
-                    if (v) attrs.push(v);
-                });
-                return attrs;
-            }"""
-        )
+        onclick_texts: list[str] = await browser.page.evaluate(_COLLECT_JS)
+        seen_pages = {1}
+        # keep discovering page links as we move (the paginate widget may only show a
+        # block of pages at a time); hard-capped to avoid a runaway loop on a UI change
+        for _ in range(50):
+            todo = sorted(
+                {int(m.group(1)) for oc in onclick_texts for m in _page_re.finditer(oc)}
+                - seen_pages)
+            if not todo:
+                break
+            p = todo[0]
+            seen_pages.add(p)
+            await browser.page.evaluate(f"movePage({p}, 10)")
+            await asyncio.sleep(2)
+            onclick_texts += await browser.page.evaluate(_COLLECT_JS)
+        if len(seen_pages) > 1:
+            logger.info("Collected %d result pages for %s–%s",
+                        len(seen_pages), start_str, end_str)
     except Exception as e:
         logger.error("Could not collect onclick attributes: %s", e)
         return None
