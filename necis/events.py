@@ -376,7 +376,7 @@ async def _submit_via_checkbox(
         logger.warning("[%s] No confirm button in modal — sizecheck returned N", event_id)
         return None
 
-    submitted_after = datetime.now()
+    submitted_after = datetime.utcnow() + timedelta(hours=9)  # KST: NECIS reqDt is server (KST) time; datetime.now() is machine-local and breaks the reqDt string-compare filter off-KST machines
     await modal_btn.click()
     await asyncio.sleep(2)
     return submitted_after
@@ -507,7 +507,7 @@ async def download_event(
                 "fileList": dl["file_list"], "reqSize": sc.get("reqSize", req_size_mb),
                 "fileCnt": "1", "chkEarth": "0",
             }
-            submitted_after = datetime.now()
+            submitted_after = datetime.utcnow() + timedelta(hours=9)  # KST: NECIS reqDt is server (KST) time; datetime.now() is machine-local and breaks the reqDt string-compare filter off-KST machines
             try:
                 dl_resp = session.post(dl_url, data=dl_params, headers=ajax_headers, timeout=30)
                 dl_data = dl_resp.json()
