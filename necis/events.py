@@ -376,7 +376,10 @@ async def _submit_via_checkbox(
         logger.warning("[%s] No confirm button in modal — sizecheck returned N", event_id)
         return None
 
-    submitted_after = datetime.now()
+    # NECIS history reqDt is KST SERVER time; comparing against machine-local
+    # datetime.now() breaks on non-KST machines (github issue #1: on PDT the
+    # cutoff undershoots by 16 h and PREVIOUS runs' ready jobs leak in).
+    submitted_after = datetime.utcnow() + timedelta(hours=9)   # KST
     await modal_btn.click()
     await asyncio.sleep(2)
     return submitted_after
@@ -507,7 +510,8 @@ async def download_event(
                 "fileList": dl["file_list"], "reqSize": sc.get("reqSize", req_size_mb),
                 "fileCnt": "1", "chkEarth": "0",
             }
-            submitted_after = datetime.now()
+            # KST, not machine-local -- see the comment at the other call site
+            submitted_after = datetime.utcnow() + timedelta(hours=9)
             try:
                 dl_resp = session.post(dl_url, data=dl_params, headers=ajax_headers, timeout=30)
                 dl_data = dl_resp.json()
