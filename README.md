@@ -1,12 +1,13 @@
 # necis-downloader
 
-Automated download of seismic waveforms from the
+Automated download of Korean permanent-network seismic waveforms: the KS network from the
 [KMA NECIS portal](https://necis.kma.go.kr) (National Earthquake Comprehensive
-Information System) using Python and Playwright.
+Information System, Python + Playwright) and the KG network from
+[KIGAM Quake](https://quake.kigam.re.kr) (FDSN web services).
 
 > **Status**
-> Continuous waveforms ✅ working &nbsp;·&nbsp;
-> Event waveforms ✅ working
+> Continuous waveforms ✅ working (KS · KG) &nbsp;·&nbsp;
+> Event waveforms ✅ working (KS · KG)
 
 ---
 
@@ -22,7 +23,9 @@ and then retrieve it from a history page. This tool automates that workflow:
 4. **Organize** miniSEED files into a `YYYY/STA/` directory tree
 
 Supports both **continuous** (daily archive) and **event-based** waveform downloads
-for the KMA KS-network (404 stations).
+for the KMA KS-network (404 stations). The KIGAM KG-network (61 operating stations) is
+fetched from KIGAM Quake's FDSN services with `--source kigam` in the same two CLIs, into the
+same file layouts — see [KG network (KIGAM Quake)](#kg-network-kigam-quake).
 
 ---
 
@@ -30,7 +33,9 @@ for the KMA KS-network (404 stations).
 
 - Python ≥ 3.9
 - Chromium — installed automatically via `playwright install chromium`
-- Active [KMA NECIS](https://necis.kma.go.kr) account
+- Active [KMA NECIS](https://necis.kma.go.kr) account (KS network)
+- For the KG network: a Geo Big Data Open Platform open-API key registered for your IP address
+  (KIGAM Quake data service), and `mseed2sac` for event SAC output
 
 ---
 
@@ -239,9 +244,10 @@ python download_events.py \
     --data-type v --no-convert-sac
 ```
 
-`--stations` and `--pre`/`--post` are accepted for API compatibility but have
-no effect — NECIS event ZIPs include all available KS stations with the server's
-default time window.
+For NECIS, `--stations` and `--pre`/`--post` have no effect — NECIS event ZIPs include
+all available KS stations with the server's default time window. With `--source kigam`
+they select the KG stations and the window (default −240 s … +360 s, about what NECIS
+event files cover).
 
 ### Output layout
 
@@ -269,6 +275,7 @@ sorted into band sub-directories (`BG/`, `HG/`, `HH/`, …) matching the standar
 ### `download_events.py` options
 
 ```
+--source {necis,kigam,both}  KS from NECIS, KG from KIGAM, or both (default: necis)
 --catalog PATH          Path to event catalog CSV (required)
 --start YYYY-MM-DD      Filter by UTC origin time (≥)
 --end   YYYY-MM-DD      Filter by UTC origin time (≤)
@@ -279,6 +286,68 @@ sorted into band sub-directories (`BG/`, `HG/`, `HH/`, …) matching the standar
 --output-dir PATH       Organized output root (default: data/necis/events)
 --poll-interval SEC     Seconds between download queue polls (default: 30)
 --max-wait SEC          Max wait per download job (default: 600)
+--pre / --post SEC      KIGAM window around the origin (default: 240 / 360)
+--channel-groups LIST   KIGAM sensor groups (default: HH?,HG?,EL?,HA?)
+```
+
+---
+
+## KG network (KIGAM Quake)
+
+[KIGAM Quake](https://quake.kigam.re.kr) serves the KIGAM Seismic Network (KG) through
+standard FDSN `station` and `dataselect` services, 2013 to about three days ago, with no
+daily quota. It has no `event` service, so event waveforms are cut from the continuous
+stream around the catalog origins. NECIS carries only KS; adding `--source kigam` gives
+both Korean permanent networks.
+
+**Access.** The Geo Big Data Open Platform open-API key goes in the `X-Open-Api-Token`
+header. KIGAM accepts it only from the IP addresses registered with the key; requests from
+any other address get `401 Authentication failed (SSO result: 400)`. On an unregistered
+machine, route through a registered one:
+
+| Variable | Default | Description |
+|---|---|---|
+| `KIGAM_TOKEN` | — | Open-API key (or put it in `KIGAM_TOKEN_FILE`) |
+| `KIGAM_TOKEN_FILE` | `~/.config/kigam/openapi_token` | Key file; must be `chmod 600` |
+| `KIGAM_SSH_TUNNEL` | — | `user@host`: open an SSH SOCKS tunnel to a registered host for the run |
+| `KIGAM_PROXY` | — | `socks5h://host:port`: use an existing proxy instead |
+
+**Channels.** By default every 100-sps sensor group is fetched: `HH?` (broadband), `EL?`
+(short period), `HG?` and `HA?` (two different accelerometers). The 20-sps `BH?`, `BG?`,
+`SL?`, `BA?` are decimated copies of these and are skipped (`--channel-groups` to change).
+Location codes are blank for every KG channel.
+
+**Continuous.** One request per station, sensor group and UTC day; one file per channel
+and day, written in the same naming as the NECIS KS tree:
+
+```bash
+# every missing day since 2024-11-01, up to today - 4 days (KIGAM runs ~3 days behind)
+python download_continuous.py --source kigam --start 2024-11-01
+python download_continuous.py --source kigam --start 2024-11-01 --dry-run   # plan only
+python download_continuous.py --source kigam --start 2024-11-01 --verify    # missing days
+
+data/kigam/continuous/
+  2026/MUN/KG.MUN.HHZ.2026.152.00.00.00     ← HH.MM.SS = first sample of the day file
+  _manifest/fetch_log.csv                    ← one row per request result (ok / nodata / error)
+```
+
+Days already on disk are skipped, so a re-run continues where the last one stopped and
+retries errors. A channel-day that returned no data is asked again on later runs until a
+request made at least 30 days after the day still finds nothing. `run_daily_kigam.sh` is
+the cron wrapper (08:00 KST; it fetches all missing days at once — there is no quota).
+Checked against an independent copy: 36 channel-days of 7 stations (HH, HG, EL) are
+identical sample for sample.
+
+**Events.** `--source kigam` (or `both`) writes next to the NECIS folders of the same
+event, so readers that glob `*.v/SAC/HH/*` pick up KS and KG alike:
+
+```
+data/necis/events/
+  20260927022844/
+    2026009255.v/   2026009255.a/            ← NECIS (KS)
+    KIGAM.v/  MSEED/  SAC/HH/  SAC/EL/        ← KIGAM (KG velocity)
+    KIGAM.a/  MSEED/  SAC/HG/  SAC/HA/        ← KIGAM (KG acceleration)
+  RESP/KIGAM_KG_<YYYYMMDD>.xml                ← KG StationXML with responses
 ```
 
 ---
@@ -294,12 +363,14 @@ necis-downloader/
 │   ├── continuous.py         Continuous waveform request submission
 │   ├── fetch_downloads.py    History API polling + HTTP download (with resume)
 │   ├── utils.py              Zip extraction, miniSEED organization
-│   └── events.py             Event waveform pipeline
-├── download_continuous.py    CLI: continuous waveforms
-├── download_events.py        CLI: event waveforms
+│   ├── events.py             Event waveform pipeline
+│   └── kigam.py              KIGAM Quake (KG) client, continuous and event download
+├── download_continuous.py    CLI: continuous waveforms (--source necis | kigam)
+├── download_events.py        CLI: event waveforms (--source necis | kigam | both)
 ├── discover_necis.py         Browser inspection / API capture tool
 ├── archive_necis.sh          Batch archive script (date range, 2-station batches)
 ├── run_daily.sh              Cron wrapper (all stations, yesterday's data, 01:00 KST)
+├── run_daily_kigam.sh        Cron wrapper for KG (every missing day, 08:00 KST)
 ├── 01.Test_pipeline.ipynb    Interactive test notebook
 ├── requirements_necis.txt    Python dependencies
 ├── pyproject.toml            Package metadata
@@ -319,6 +390,10 @@ necis-downloader/
   frequently drops connections mid-transfer. The downloader resumes via HTTP
   Range requests; expect 6–12 hours to download a full day of all-station data.
 - Requires an active NECIS account (KMA employee or registered researcher).
+- **KIGAM:** the key works only from its registered IP addresses (use `KIGAM_SSH_TUNNEL`
+  or `KIGAM_PROXY` elsewhere). Data appear about three days late. Eight concurrent
+  requests are refused with HTTP 400 (four are fine); the client retries 400 and uses
+  two at a time by default.
 
 ---
 

@@ -250,15 +250,16 @@ def organize_events(
 
 
 def _convert_mseed_to_sac(mseed_dir: Path, sac_dir: Path) -> None:
-    """Run mseed2sac on KS.* miniSEED files, then sort .SAC files by channel band.
+    """Run mseed2sac on the miniSEED files (KS.*, KG.*, ...), then sort .SAC files by channel band.
 
     Band subdirectories match the kma_waveforms convention: HG/, BG/, LG/, HH/, etc.
     The band is taken from the first two characters of the channel code (field [3]).
     """
     sac_dir.mkdir(parents=True, exist_ok=True)
-    ks_files = sorted(mseed_dir.glob("KS.*"))
+    ks_files = sorted(f for f in mseed_dir.iterdir()
+                      if f.is_file() and len(f.name.split(".")) == 8 and not f.name.endswith(".SAC"))
     if not ks_files:
-        logger.warning("No KS.* files in %s — skipping SAC conversion", mseed_dir)
+        logger.warning("No miniSEED files in %s — skipping SAC conversion", mseed_dir)
         return
     if not _MSEED2SAC:
         raise RuntimeError(

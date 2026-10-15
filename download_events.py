@@ -1,6 +1,14 @@
 #!/usr/bin/env python3
 """
-Download event waveforms from NECIS.
+Download event waveforms from NECIS (KS network) and/or KIGAM Quake (KG network).
+
+Sources (--source)
+------------------
+necis   KMA NECIS event ZIPs: every KS station, NECIS's own fixed window (default)
+kigam   KIGAM Quake FDSN: every KG station, cut from origin - --pre to origin + --post
+both    NECIS, then KIGAM, into the same event folders
+KIGAM needs its open-API key and, from an unregistered machine, KIGAM_SSH_TUNNEL or KIGAM_PROXY
+(see necis/kigam.py); it needs no NECIS account.
 
 Catalog formats accepted
 ------------------------
@@ -15,8 +23,11 @@ KMA catalog format (UTC datetime + event_id):
 Output layout (matches kma_waveforms/ in the Jangsung cluster project):
   data/necis/events/
     {UTC_YYYYMMDDHHmmss}/
-      {NECIS_ID}.a/  MSEED/  SAC/HG/  ...   ← acceleration
-      {NECIS_ID}.v/  MSEED/  SAC/HH/  ...   ← velocity
+      {NECIS_ID}.a/  MSEED/  SAC/HG/  ...   ← KS acceleration (NECIS)
+      {NECIS_ID}.v/  MSEED/  SAC/HH/  ...   ← KS velocity (NECIS)
+      KIGAM.a/       MSEED/  SAC/HG/ SAC/HA/  ← KG acceleration (KIGAM)
+      KIGAM.v/       MSEED/  SAC/HH/ SAC/EL/  ← KG velocity (KIGAM)
+    RESP/KIGAM_KG_<YYYYMMDD>.xml            ← KG StationXML with responses
 
 Usage
 -----
@@ -31,17 +42,22 @@ Usage
     # Acceleration only, no SAC conversion
     python download_events.py --catalog event_catalog.csv --data-type a --no-convert-sac
 
+    # KS from NECIS and KG from KIGAM for the same catalog
+    python download_events.py --catalog event_catalog.csv --source both
+
 Options
 -------
+    --source        necis | kigam | both (default: necis)
     --catalog       Path to catalog CSV (default: auto-detect)
     --start         YYYY-MM-DD  Filter events on/after this date
     --end           YYYY-MM-DD  Filter events on/before this date
     --min-mag       Minimum magnitude threshold (default: 0.0)
-    --stations      Comma-separated station codes
+    --stations      Comma-separated station codes (KIGAM: KG subset; default all KG stations)
     --station-csv   Path to KP_station_list.csv
     --channels      Comma-separated channels, e.g. HHZ,HHN,HHE (default: all 3 components)
-    --pre           Seconds before origin time (default: 30)
-    --post          Seconds after origin time  (default: 120)
+    --channel-groups  KIGAM sensor groups (default: HH?,HG?,EL?,HA? = every 100-sps sensor)
+    --pre           KIGAM: seconds before origin time (default: 240; NECIS uses its own window)
+    --post          KIGAM: seconds after origin time  (default: 360)
     --data-type     a (acceleration), v (velocity), or both (default: both)
     --convert-sac / --no-convert-sac
                     Convert miniSEED → SAC via mseed2sac (default: on)
@@ -54,11 +70,12 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import os
 import sys
 from pathlib import Path
 
-from necis.config import NECISConfig
-from necis.events import run_events
+from necis import kigam
+from necis.events import filter_catalog, load_catalog
 
 logging.basicConfig(
     level=logging.INFO,
@@ -104,6 +121,10 @@ def _load_stations(csv_path: str) -> list[str]:
 def main():
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--source",       default="necis", choices=["necis", "kigam", "both"],
+                   help="necis (KS), kigam (KG) or both (default: necis)")
+    p.add_argument("--channel-groups", default=",".join(kigam.DEFAULT_GROUPS),
+                   help="KIGAM sensor groups (default: %(default)s)")
     p.add_argument("--catalog",      default=_find_catalog(),
                    help="Path to event catalog CSV")
     p.add_argument("--start",        metavar="YYYY-MM-DD",
@@ -118,10 +139,10 @@ def main():
                    help="Path to KP_station_list.csv")
     p.add_argument("--channels",     default="HHZ,HHN,HHE",
                    help="Comma-separated channels (default: HHZ,HHN,HHE)")
-    p.add_argument("--pre",          type=int, default=30,  metavar="SEC",
-                   help="Seconds before origin time (default: 30)")
-    p.add_argument("--post",         type=int, default=120, metavar="SEC",
-                   help="Seconds after origin time (default: 120)")
+    p.add_argument("--pre",          type=float, default=kigam.EVENT_PRE_S, metavar="SEC",
+                   help="KIGAM: seconds before origin time (default: %(default)s; NECIS uses its own window)")
+    p.add_argument("--post",         type=float, default=kigam.EVENT_POST_S, metavar="SEC",
+                   help="KIGAM: seconds after origin time (default: %(default)s)")
     p.add_argument("--data-type",    default="both",
                    choices=["a", "v", "both"],
                    help="Data type: a=acceleration, v=velocity, both (default: both)")
@@ -136,48 +157,66 @@ def main():
     if not args.catalog:
         sys.exit("Provide --catalog (no catalog CSV found automatically)")
 
-    if args.stations:
-        stations = [s.strip() for s in args.stations.split(",") if s.strip()]
-    elif args.station_csv:
-        stations = _load_stations(args.station_csv)
-        if not stations:
-            sys.exit(f"No stations loaded from {args.station_csv}")
-        logger.info("Loaded %d stations from %s", len(stations), args.station_csv)
-    else:
-        sys.exit("Provide --stations or a valid --station-csv")
-
-    # Map channels to component letters (last char) for NECIS checkboxes
-    channels   = [c.strip() for c in args.channels.split(",") if c.strip()]
-    components = list({c[-1].upper() for c in channels})
-
     data_types = ["a", "v"] if args.data_type == "both" else [args.data_type]
-
-    overrides = {"capture_api": args.capture_api}
-    cfg = NECISConfig.from_env(**overrides)
-
     out_root = Path(args.output_dir) if args.output_dir else None
 
-    logger.info(
-        "Event download | catalog: %s | stations: %d | types: %s | SAC: %s",
-        args.catalog, len(stations), data_types, args.convert_sac,
-    )
+    if args.source in ("necis", "both"):
+        from necis.config import NECISConfig
+        from necis.events import run_events
 
-    asyncio.run(
-        run_events(
-            config=cfg,
-            catalog_path=Path(args.catalog),
-            stations=stations,
-            components=components,
+        if args.stations:
+            stations = [s.strip() for s in args.stations.split(",") if s.strip()]
+        elif args.station_csv:
+            stations = _load_stations(args.station_csv)
+            if not stations:
+                sys.exit(f"No stations loaded from {args.station_csv}")
+            logger.info("Loaded %d stations from %s", len(stations), args.station_csv)
+        else:
+            sys.exit("Provide --stations or a valid --station-csv")
+
+        # Map channels to component letters (last char) for NECIS checkboxes
+        channels   = [c.strip() for c in args.channels.split(",") if c.strip()]
+        components = list({c[-1].upper() for c in channels})
+
+        cfg = NECISConfig.from_env(capture_api=args.capture_api)
+        out_root = out_root or (cfg.download_dir / "events")
+        logger.info(
+            "NECIS event download | catalog: %s | stations: %d | types: %s | SAC: %s",
+            args.catalog, len(stations), data_types, args.convert_sac,
+        )
+        asyncio.run(
+            run_events(
+                config=cfg,
+                catalog_path=Path(args.catalog),
+                stations=stations,
+                components=components,
+                pre_sec=args.pre,
+                post_sec=args.post,
+                min_magnitude=args.min_mag,
+                start_date=args.start,
+                end_date=args.end,
+                data_types=data_types,
+                convert_sac=args.convert_sac,
+                out_root=out_root,
+            )
+        )
+
+    if args.source in ("kigam", "both"):
+        catalog = filter_catalog(load_catalog(Path(args.catalog)), args.min_mag, args.start, args.end)
+        kg_stations = ([s.strip() for s in args.stations.split(",") if s.strip()]
+                       if args.stations and args.source == "kigam" else None)
+        kcfg = kigam.KigamConfig.from_env()            # also loads .env
+        kigam.run_kigam_events(
+            kcfg,
+            catalog,
+            out_root or Path(os.environ.get("NECIS_DOWNLOAD_DIR", "data/necis")) / "events",
             pre_sec=args.pre,
             post_sec=args.post,
-            min_magnitude=args.min_mag,
-            start_date=args.start,
-            end_date=args.end,
             data_types=data_types,
             convert_sac=args.convert_sac,
-            out_root=out_root,
+            stations=kg_stations,
+            groups=[g.strip() for g in args.channel_groups.split(",") if g.strip()],
         )
-    )
 
 
 if __name__ == "__main__":

@@ -26,8 +26,14 @@ Usage
     # Also capture API calls
     python download_continuous.py --capture-api
 
+    # KG network from KIGAM Quake: every missing day since 2024-11-01 (up to today - 4 days)
+    python download_continuous.py --source kigam --start 2024-11-01
+    python download_continuous.py --source kigam --start 2024-11-01 --dry-run   # plan only
+    python download_continuous.py --source kigam --start 2024-11-01 --verify    # report gaps
+
 Options
 -------
+    --source        necis (KS, default) | kigam (KG)
     --date          YYYY-MM-DD   Single day (overrides --start/--end)
     --start         YYYY-MM-DD   Range start (default: yesterday)
     --end           YYYY-MM-DD   Range end   (default: yesterday)
@@ -41,9 +47,19 @@ Options
     --poll-interval SEC         Seconds between polls (default: 30)
     --max-wait      SEC         Max seconds to wait for server (default: 600)
     --organize/--no-organize    Extract + organize into date tree (default: on)
-    --continuous-dir PATH       Root for organized data (default: /data/continuous)
+    --continuous-dir PATH       Root for organized data (default: /data/continuous;
+                                kigam: data/kigam/continuous)
 
-Credentials: set NECIS_USER and NECIS_PASS (or create a .env file).
+KIGAM only (--source kigam; one request per station, sensor group and UTC day):
+    --channel-groups  Sensor groups (default: HH?,HG?,EL?,HA? = every 100-sps sensor)
+    --lag-days N      Default --end = today (UTC) - N days (default: 4; KIGAM runs ~3 days behind)
+    --jobs N          Concurrent requests (default: 2)
+    --dry-run         Print the plan only
+    --verify          Report days expected / on disk / missing per station and sensor
+
+Credentials: NECIS_USER and NECIS_PASS (or a .env file) for NECIS; the KIGAM open-API key
+(KIGAM_TOKEN or ~/.config/kigam/openapi_token) and, from an unregistered machine,
+KIGAM_SSH_TUNNEL or KIGAM_PROXY for KIGAM (see necis/kigam.py).
 """
 
 from __future__ import annotations
@@ -69,6 +85,16 @@ logger = logging.getLogger(__name__)
 def _parse_args():
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--source", default="necis", choices=["necis", "kigam"],
+                   help="necis (KS network, default) or kigam (KG network)")
+    p.add_argument("--channel-groups", default="HH?,HG?,EL?,HA?",
+                   help="kigam: sensor groups (default: %(default)s)")
+    p.add_argument("--lag-days", type=int, default=4,
+                   help="kigam: default --end is today (UTC) minus this many days (default: 4)")
+    p.add_argument("--jobs", type=int, default=2, help="kigam: concurrent requests (default: 2)")
+    p.add_argument("--dry-run", action="store_true", help="kigam: print the plan only")
+    p.add_argument("--verify", action="store_true",
+                   help="kigam: report days expected / on disk / missing, then exit")
     p.add_argument("--date",        metavar="YYYY-MM-DD")
     p.add_argument("--start",       metavar="YYYY-MM-DD")
     p.add_argument("--end",         metavar="YYYY-MM-DD")
@@ -129,8 +155,49 @@ def _load_stations_from_csv(csv_path: str, network: str = "KS") -> list[str]:
         return []
 
 
+def _main_kigam(args) -> int:
+    import signal
+    from datetime import datetime, timezone
+    from necis import kigam
+
+    def _term(signum, frame):                  # kill / cron stop: unwind so the tunnel is closed
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, _term)
+
+    if args.date:
+        start = end = date.fromisoformat(args.date)
+    else:
+        end = (date.fromisoformat(args.end) if args.end
+               else datetime.now(timezone.utc).date() - timedelta(days=args.lag_days))
+        start = date.fromisoformat(args.start) if args.start else end
+    if end < start:
+        sys.exit("--end must be >= --start")
+    root = Path(args.continuous_dir or Path(__file__).parent / "data" / "kigam" / "continuous")
+    stations = [s.strip() for s in args.stations.split(",") if s.strip()] if args.stations else None
+    groups = [g.strip() for g in args.channel_groups.split(",") if g.strip()]
+    cfg = kigam.KigamConfig.from_env()
+
+    if args.verify:
+        rows = kigam.verify_continuous(root, start, end, cfg, stations, groups)
+        n_miss = sum(r[4] for r in rows)
+        for r in rows:
+            print("{}.{}: days {} present {} missing {} {}".format(*r))
+        print(f"{len(rows)} station-sensors, {sum(r[2] for r in rows):,} days expected, "
+              f"{n_miss:,} missing ({start} .. {end}, {root})")
+        return 0
+    try:
+        n_err = kigam.run_kigam_continuous(cfg, root, start, end, stations, groups,
+                                           jobs=args.jobs, dry_run=args.dry_run)
+    except KeyboardInterrupt:
+        logger.warning("KIGAM run stopped by signal; finished files are kept, re-run to continue")
+        return 130
+    return 1 if n_err else 0
+
+
 def main():
     args = _parse_args()
+    if args.source == "kigam":
+        sys.exit(_main_kigam(args))
 
     yesterday = date.today() - timedelta(days=1)
     if args.date:

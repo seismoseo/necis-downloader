@@ -127,6 +127,18 @@ def load_catalog(csv_path: Path, tz_offset_hours: int = 9) -> pd.DataFrame:
     return df
 
 
+def filter_catalog(df: pd.DataFrame, min_magnitude: float = 0.0,
+                   start_date: Optional[str] = None, end_date: Optional[str] = None) -> pd.DataFrame:
+    """Magnitude and UTC date filters shared by the NECIS and KIGAM event runs."""
+    if min_magnitude > 0 and "magnitude" in df.columns:
+        df = df[df["magnitude"] >= min_magnitude]
+    if start_date:
+        df = df[df["origin_time"] >= pd.Timestamp(start_date)]
+    if end_date:
+        df = df[df["origin_time"] <= pd.Timestamp(end_date)]
+    return df
+
+
 # ---------------------------------------------------------------------------
 # onclick attribute parsers
 # ---------------------------------------------------------------------------
@@ -421,10 +433,12 @@ async def download_event(
     out_root = out_root or (browser.cfg.download_dir / "events")
     zip_dir.mkdir(parents=True, exist_ok=True)
 
-    # Skip data types whose MSEED dir already contains files
+    # Skip data types whose MSEED dir already contains files (NECIS folders only: a KIGAM.{a,v}
+    # folder of the same event holds KG data and must not make the KS download look done)
     remaining = []
     for dt in data_types:
-        candidates = list(out_root.glob(f"{event_id}/*.{dt}/MSEED"))
+        candidates = [c for c in out_root.glob(f"{event_id}/*.{dt}/MSEED")
+                      if not c.parent.name.startswith("KIGAM.")]
         if candidates and any(f for f in candidates[0].iterdir() if f.is_file()):
             logger.info("[%s] %s already downloaded — skipping", event_id, dt)
         else:
@@ -588,15 +602,9 @@ async def run_events(
     tz_offset_hours : hours to subtract from catalog times to get UTC (9 for KST)
     out_root        : organized output root (default: cfg.download_dir/events)
     """
-    catalog  = load_catalog(catalog_path, tz_offset_hours=tz_offset_hours)
+    catalog  = filter_catalog(load_catalog(catalog_path, tz_offset_hours=tz_offset_hours),
+                              min_magnitude, start_date, end_date)
     out_root = out_root or (config.download_dir / "events")
-
-    if min_magnitude > 0 and "magnitude" in catalog.columns:
-        catalog = catalog[catalog["magnitude"] >= min_magnitude]
-    if start_date:
-        catalog = catalog[catalog["origin_time"] >= pd.Timestamp(start_date)]
-    if end_date:
-        catalog = catalog[catalog["origin_time"] <= pd.Timestamp(end_date)]
 
     logger.info(
         "Events to download: %d | types: %s | SAC: %s",

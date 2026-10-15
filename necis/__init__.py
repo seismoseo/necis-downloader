@@ -1,5 +1,5 @@
 """
-necis — KMA NECIS waveform downloader.
+necis — KMA NECIS (KS) and KIGAM Quake (KG) waveform downloader.
 
 Public API
 ----------
@@ -17,6 +17,9 @@ extract_zips              unzip downloaded archives
 load_catalog              read event catalog CSV (Jangsung or KMA format)
 download_event            download waveforms for a single event
 run_events                batch event waveform download
+KigamConfig, KigamClient  KIGAM Quake FDSN access (KG network)
+run_kigam_continuous      KG continuous day files for a date range
+run_kigam_events          KG event waveforms for a catalog
 """
 
 from .config import NECISConfig
@@ -25,9 +28,10 @@ from .continuous import request_day, run_continuous
 from .fetch_downloads import fetch_ready_downloads, run_fetch
 from .utils import (process_continuous_downloads, organize_continuous,
                     organize_events_kma, organize_old_event_by_channel, extract_zips)
-from .events import load_catalog, download_event, run_events
+from .events import load_catalog, filter_catalog, download_event, run_events
+from .kigam import KigamConfig, KigamClient, run_kigam_continuous, run_kigam_events
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 __all__ = [
     "NECISConfig",
@@ -43,5 +47,10 @@ __all__ = [
     "extract_zips",
     "load_catalog",
     "download_event",
+    "filter_catalog",
     "run_events",
+    "KigamConfig",
+    "KigamClient",
+    "run_kigam_continuous",
+    "run_kigam_events",
 ]
