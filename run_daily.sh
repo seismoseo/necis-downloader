@@ -37,6 +37,18 @@ CONTINUOUS_DIR="${CONTINUOUS_DIR:-/home/msseo/works/Claude/data/necis/continuous
 
 mkdir -p logs
 
+# One continuous download at a time.  Wait (up to 6 h) for a manual or overrunning run to
+# finish, so the date below is computed after it has organized its day — otherwise the same
+# day would be requested twice.  The lock is held until this script (and its python) exits.
+exec 9>logs/necis_continuous.lock
+if ! flock -n 9; then
+    echo "=== $(date '+%Y-%m-%d %H:%M:%S') Another NECIS continuous download holds logs/necis_continuous.lock — waiting (up to 6 h) ==="
+    if ! flock -w 21600 9; then
+        echo "=== $(date '+%Y-%m-%d %H:%M:%S') Still locked after 6 h — skipping this run ==="
+        exit 1
+    fi
+fi
+
 # Never request data from the most recent 2 days — NECIS may not have it yet.
 LIMIT=$(date -d "2 days ago" +%Y-%m-%d)
 

@@ -21,6 +21,11 @@ Split archives: when NECIS packages more than ~40 MB (e.g. all-stations ~10 GB),
 it produces a split ZIP: {name}_part.z01 (data) + {name}_part.zip (central dir).
 The history API leaves downloadPath empty for these.  We detect them by browsing
 the FTP HTTP directory listing and download both parts; unzip handles reassembly.
+
+Stuck status (seen 2026-11-02): NECIS finished a whole-day package in 15 min but kept its
+history entry at "P" for more than 8 h.  While our request is "P", _poll_for_ready therefore
+also looks for our finished package on the public file list (finished = the zip's end record,
+the last thing written, is present) and treats it as ready.
 """
 
 from __future__ import annotations
@@ -28,6 +33,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import struct
 import time
 from datetime import datetime
 from pathlib import Path
@@ -170,6 +176,24 @@ async def _poll_for_ready(
         if ready:
             return ready
 
+        # NECIS can leave a finished package at "P" for hours: use the package if it is
+        # finished on the file server (one per stuck request, else keep waiting).
+        if processing and cutoff:
+            found = _find_finished_packages_on_ftp(
+                session, processing[0].get("ftpUrl") or "", _ftp_username(browser.cfg), submitted_after)
+            if found and len(found) == len(processing):
+                logger.warning(
+                    "[poll #%d] NECIS still lists %d request(s) as processing, but the finished "
+                    "package is on the file server: %s — downloading it",
+                    attempt, len(processing), ", ".join(p.rsplit("/", 1)[-1] for p in found))
+                stuck = sorted(processing, key=lambda r: r.get("reqDt") or "")
+                return [dict(r, status=STATUS_COMPLETE,
+                             downloadPath=None if p.endswith("_part.zip") else p)  # split → FTP-listing branch
+                        for r, p in zip(stuck, found)]
+            if found:
+                logger.warning("[poll #%d] %d finished package(s) on the file server for %d processing "
+                               "request(s) — ambiguous, still waiting", attempt, len(found), len(processing))
+
         # Only give up when we get consecutive *successful* empty responses — a
         # transient API error must not be treated as "nothing in progress".
         if api_ok and not processing:
@@ -304,6 +328,71 @@ def _download_file(session: requests.Session, url: str, out_dir: Path,
     if tmp is not None and tmp.exists():
         tmp.unlink(missing_ok=True)
     return None
+
+
+def _ftp_username(cfg: NECISConfig) -> Optional[str]:
+    """NECIS login as it appears in FTP file names ({reqId}_{username}[_part].zip)."""
+    raw = getattr(cfg, "username", None)
+    return raw.split("@")[0] if raw else None
+
+
+def _zip_entry_count(session: requests.Session, url: str) -> Optional[int]:
+    """Number of files in the zip's end record (read from the last 64 KB), or None if the
+    end record is not there yet.  A zip writer puts the end record down last, so its
+    presence means the package (all split parts) is finished."""
+    try:
+        resp = session.get(url, headers={"Range": "bytes=-65536"}, timeout=60)
+        resp.raise_for_status()
+    except Exception as e:
+        logger.warning("Cannot read the end of %s: %s", url, e)
+        return None
+    tail = resp.content
+    i = tail.rfind(b"PK\x05\x06")
+    # The end record must close the file exactly (22 bytes + comment), not just occur in the data.
+    if i < 0 or len(tail) < i + 22 or i + 22 + struct.unpack("<H", tail[i + 20:i + 22])[0] != len(tail):
+        return None
+    n = struct.unpack("<H", tail[i + 10:i + 12])[0]
+    j = tail.rfind(b"PK\x06\x06", 0, i)
+    if n == 0xFFFF and j >= 0 and len(tail) >= j + 40:      # zip64: true count in the zip64 end record
+        n = struct.unpack("<Q", tail[j + 32:j + 40])[0]
+    return n
+
+
+def _find_finished_packages_on_ftp(
+    session: requests.Session,
+    ftp_base: str,
+    username: Optional[str],
+    submitted_after: datetime,
+) -> list[str]:
+    """Our finished packages on the public file list, as history-style download paths.
+
+    Candidates are {reqId}_{username}.zip and {reqId}_{username}_part.zip (+ .z01) listed at or
+    after submitted_after (listing times are KST with minute resolution, like reqDt); a candidate
+    counts only when its zip end record is present.  Returns paths like
+    '/data/ftp/mseed/427399_user_part.zip', ordered by request ID.
+    """
+    if not ftp_base or not username:
+        return []
+    try:
+        resp = session.get(ftp_base.rstrip("/") + "/mseed/", timeout=30)
+        resp.raise_for_status()
+    except Exception as e:
+        logger.warning("Cannot browse FTP directory: %s", e)
+        return []
+    html = resp.text
+    floor = submitted_after.replace(second=0, microsecond=0)
+    found = []
+    for name, ts in re.findall(
+            rf'href="(\d+_{re.escape(username)}(?:_part)?\.zip)"[^\n]*?(\d{{2}}-\w{{3}}-\d{{4}} \d{{2}}:\d{{2}})', html):
+        if datetime.strptime(ts, "%d-%b-%Y %H:%M") < floor:
+            continue
+        if name.endswith("_part.zip") and f'href="{name[:-4]}.z01"' not in html:
+            continue
+        n = _zip_entry_count(session, ftp_base.rstrip("/") + "/mseed/" + name)
+        if n:
+            logger.info("Finished package on the file server: %s (%d files, listed %s)", name, n, ts)
+            found.append("/data/ftp/mseed/" + name)
+    return sorted(found, key=lambda p: int(p.rsplit("/", 1)[-1].split("_")[0]))
 
 
 def _extract_req_id(record: dict) -> Optional[str]:
@@ -558,12 +647,10 @@ async def fetch_ready_downloads(
             req_id = _extract_req_id(record)
             if req_id:
                 logger.info("Using req_id=%s to filter FTP listing", req_id)
-            _raw_user = getattr(browser.cfg, "username", None)
-            _ftp_user = _raw_user.split("@")[0] if _raw_user else None
             pairs = _find_split_parts_on_ftp(
                 session, ftp_base,
                 req_id=req_id,
-                username=_ftp_user,
+                username=_ftp_username(browser.cfg),
                 submitted_after=submitted_after,
             )
             for z01_url, zip_url in pairs:

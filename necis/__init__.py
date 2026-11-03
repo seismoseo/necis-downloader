@@ -31,7 +31,7 @@ from .utils import (process_continuous_downloads, organize_continuous,
 from .events import load_catalog, filter_catalog, download_event, run_events
 from .kigam import KigamConfig, KigamClient, run_kigam_continuous, run_kigam_events
 
-__version__ = "1.1.0"
+__version__ = "1.1.1"
 
 __all__ = [
     "NECISConfig",

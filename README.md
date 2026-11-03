@@ -113,7 +113,9 @@ crontab -e
 ```
 
 `run_daily.sh` downloads yesterday's data for all available NECIS stations
-using the single-request approach above.
+using the single-request approach above. It holds `logs/necis_continuous.lock`
+while it runs, so a manual run and the cron job never request the same day twice
+(the cron job waits up to 6 h for the other run to finish).
 
 ---
 
@@ -223,6 +225,15 @@ Times are interpreted as KST and converted to UTC automatically.
 datetime,event_id,...
 2016-01-01 17:27:10,201601_0001,...
 ```
+
+**The NECIS event list itself:** `fetch_event_catalog.py` saves the list behind
+NECIS's event page as one CSV with KST and UTC times, checked against the server's
+own event counts year by year:
+```bash
+python fetch_event_catalog.py                    # domestic events, 1978 to today
+python fetch_event_catalog.py --foreign          # the foreign list instead
+```
+Output: `data/necis/catalog/necis_events_<domestic|foreign>_<first>_<last>.csv`.
 
 ### Usage
 
@@ -367,6 +378,7 @@ necis-downloader/
 │   └── kigam.py              KIGAM Quake (KG) client, continuous and event download
 ├── download_continuous.py    CLI: continuous waveforms (--source necis | kigam)
 ├── download_events.py        CLI: event waveforms (--source necis | kigam | both)
+├── fetch_event_catalog.py    The NECIS event list (1978 onward) as one CSV
 ├── discover_necis.py         Browser inspection / API capture tool
 ├── archive_necis.sh          Batch archive script (date range, 2-station batches)
 ├── run_daily.sh              Cron wrapper (all stations, yesterday's data, 01:00 KST)
@@ -389,6 +401,15 @@ necis-downloader/
 - **Server throughput:** The NECIS FTP server delivers at ~0.5 MB/s and
   frequently drops connections mid-transfer. The downloader resumes via HTTP
   Range requests; expect 6–12 hours to download a full day of all-station data.
+- **NECIS page bug (since 2026-10-28):** after the 20-sps option was removed, the
+  continuous page's 전체다운로드 (download all) sends an empty sample-rate field and
+  NECIS refuses the request ("다운받을 수 있는 파일이 없습니다"). Since 1.1.1 the
+  downloader works around it, and counts a request as submitted only when NECIS
+  replies that it was accepted.
+- **Stuck "processing" status:** NECIS has left a finished package at 처리중
+  (processing) for hours. While a request is processing, the downloader also looks
+  for its finished package on the public file list (finished = the zip's end
+  record is present) and downloads it.
 - Requires an active NECIS account (KMA employee or registered researcher).
 - **KIGAM:** the key works only from its registered IP addresses (use `KIGAM_SSH_TUNNEL`
   or `KIGAM_PROXY` elsewhere). Data appear about three days late. Eight concurrent

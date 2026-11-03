@@ -84,6 +84,26 @@ async def _set_components(browser: NECISBrowser, components: Sequence[str]):
             pass
 
 
+async def _fix_sample_rate_field(browser: NECISBrowser):
+    """Work around a NECIS page bug that has blanked sampleCheckBoxStr since 2026-10-28.
+
+    fn_calc_download_size() builds sampleCheckBoxStr by looping over
+    form.sampleCheckBox.length.  Since the 20-sps option was removed only the
+    100-sps box is left, form.sampleCheckBox is then a single element with no
+    .length, the string stays '' and the 'all' download is refused with
+    "다운받을 수 있는 파일이 없습니다".  A hidden, unchecked second box makes the
+    page's own loop produce '100' again (verified 2026-11-02: result 'Y').
+    """
+    boxes = await browser.page.evaluate(
+        "() => { const b = document.querySelectorAll('input[name=sampleCheckBox]');"
+        "  if (b.length === 1) { const x = document.createElement('input');"
+        "    x.type = 'checkbox'; x.name = 'sampleCheckBox'; x.value = ''; x.style.display = 'none';"
+        "    b[0].parentNode.insertBefore(x, b[0].nextSibling); }"
+        "  return document.querySelectorAll('input[name=sampleCheckBox]').length; }"
+    )
+    logger.debug("sampleCheckBox elements: %d", boxes)
+
+
 async def _select_stations(browser: NECISBrowser, stations: Sequence[str]):
     """Select only the requested stations for download.
 
@@ -160,6 +180,7 @@ async def request_day(
     await browser.goto_continuous()
     await _fill_date(browser, day)
     await _set_components(browser, components)
+    await _fix_sample_rate_field(browser)
 
     if stations is not None:
         logger.info("[%s] Selecting %d station(s) …", day, len(stations))
@@ -191,10 +212,21 @@ async def request_day(
             SEL_MODAL_CONFIRM, timeout=5_000, state="visible"
         )
         if confirm:
-            await confirm.click()
+            # The click only sends the request; NECIS's JSON reply says whether it was queued
+            # (result 'Y') or refused (e.g. 'E' + msg) -- never count the click as success.
+            async with browser.page.expect_response(
+                lambda r: "/fileDownload/download/" in r.url and "continueswavefilesNewAjax" in r.url,
+                timeout=30_000,
+            ) as resp_info:
+                await confirm.click()
+            reply = await (await resp_info.value).json()
             await asyncio.sleep(1)
-            logger.info("[%s] Download request submitted ✓", day)
-            return True
+            msg = " ".join((reply.get("msg") or "").split())
+            if reply.get("result") == "Y":
+                logger.info("[%s] Download request accepted by NECIS ✓", day)
+                return True
+            logger.error("[%s] NECIS refused the request (result %r): %s", day, reply.get("result"), msg)
+            return False
     except Exception as e:
         shot = await browser.screenshot(f"continuous_{day}_modal_error")
         logger.error("[%s] Modal confirm failed: %s (see %s)", day, e, shot)
