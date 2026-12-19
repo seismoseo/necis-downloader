@@ -65,14 +65,11 @@ KIGAM_SSH_TUNNEL or KIGAM_PROXY for KIGAM (see necis/kigam.py).
 from __future__ import annotations
 
 import argparse
-import asyncio
 import logging
 import sys
 from datetime import date, timedelta
 from pathlib import Path
 
-from necis.config import NECISConfig
-from necis.continuous import run_continuous
 
 logging.basicConfig(
     level=logging.INFO,
@@ -101,7 +98,14 @@ def _parse_args():
     p.add_argument("--stations",    metavar="STA1,STA2,...")
     p.add_argument("--station-csv", metavar="PATH",
                    default="")
-    p.add_argument("--channels",    default="HHZ,HHN,HHE")
+    p.add_argument("--channels",    default="HHZ,HHN,HHE",
+                   help="necis: the components to fetch, by their last letter (default Z,N,E), for "
+                        "every --sensor-groups group")
+    p.add_argument("--sensor-groups", default="HG,HH,EL",
+                   help="necis: sensor groups (default %(default)s, what the KS archive holds)")
+    p.add_argument("--staging-dir", metavar="PATH",
+                   help="necis: where a day's batches wait until all have arrived "
+                        "(default: <continuous-dir>/../continuous_staging)")
     p.add_argument("--output-dir",  metavar="PATH")
     p.add_argument("--capture-api", action="store_true")
 
@@ -194,18 +198,23 @@ def _main_kigam(args) -> int:
     return 1 if n_err else 0
 
 
-def main():
-    args = _parse_args()
-    if args.source == "kigam":
-        sys.exit(_main_kigam(args))
+_QUEUE_ERA_FLAGS = ("--fetch", "--no-fetch", "--fetch-only", "--submitted-after", "--poll-interval",
+                    "--max-wait", "--organize", "--no-organize", "--batch-size", "--capture-api",
+                    "--output-dir")
+
+
+def _main_necis(args) -> int:
+    """KS continuous waveforms through NECIS's download API (necis/dataselect.py, since 2026-12-10)."""
+    from necis import dataselect
+    from necis.config import _load_dotenv
+    _load_dotenv()
 
     yesterday = date.today() - timedelta(days=1)
     if args.date:
         start = end = date.fromisoformat(args.date)
     else:
         start = date.fromisoformat(args.start) if args.start else yesterday
-        end   = date.fromisoformat(args.end)   if args.end   else yesterday
-
+        end = date.fromisoformat(args.end) if args.end else yesterday
     if end < start:
         sys.exit("--end must be >= --start")
 
@@ -215,122 +224,36 @@ def main():
         stations = _load_stations_from_csv(args.station_csv, args.network)
         if not stations:
             sys.exit(f"No stations loaded from {args.station_csv}")
-        logger.info("Loaded %d stations from %s (network=%s)",
-                    len(stations), args.station_csv, args.network or "all")
     else:
-        stations = None  # all stations currently on the NECIS page (scraped from DOM)
-        logger.info("No station list provided — all available NECIS stations will be requested")
+        stations = None                                  # every station: first-letter patterns A*..Z*
+    components = list(dict.fromkeys(c.strip()[-1].upper() for c in args.channels.split(",") if c.strip()))
+    groups = [g.strip().upper() for g in args.sensor_groups.split(",") if g.strip()]
+    cont_root = Path(args.continuous_dir or Path(__file__).parent / "data" / "necis" / "continuous")
+    staging = Path(args.staging_dir or cont_root.parent / "continuous_staging")
 
-    channels = [c.strip() for c in args.channels.split(",") if c.strip()]
-    # NECIS component checkboxes use single-letter codes (last char of channel name)
-    components = [c[-1] for c in channels]
+    used = [f for f in _QUEUE_ERA_FLAGS if any(a == f or a.startswith(f + "=") for a in sys.argv[1:])]
+    if used:
+        logger.info("Ignored (NECIS's request queue was replaced on 2026-12-10): %s", " ".join(used))
+    logger.info("Continuous download (NECIS API) | %s → %s | %s | channels %s",
+                start, end, f"{len(stations)} station(s)" if stations else "all stations",
+                ",".join(dataselect.channel_codes(groups, components)))
 
-    overrides = {"capture_api": args.capture_api}
-    if args.output_dir:
-        overrides["download_dir"] = Path(args.output_dir)
-    cfg = NECISConfig.from_env(**overrides)
-
-    sta_desc = f"{len(stations)} station(s)" if stations is not None else "all NECIS stations"
-    logger.info("Continuous download | %s → %s | %s | channels: %s",
-                start, end, sta_desc, channels)
-
-    if not args.fetch:
-        # Submit-only mode: queue all days then exit (user fetches manually later)
-        asyncio.run(run_continuous(cfg, start, end, stations, components))
-        return
-
-    # Full pipeline: for each day — submit batches → poll/download → organize
-    from datetime import datetime
-    from necis.browser import NECISBrowser
-    from necis.continuous import request_day
-    from necis.fetch_downloads import fetch_ready_downloads
-    from necis.utils import process_continuous_downloads
-
-    zip_dir   = cfg.download_dir / "zips"
-    cont_root = Path(args.continuous_dir or "/home/msseo/works/Claude/data/necis/continuous")
-
-    if args.fetch_only:
-        submitted_after = None
-        if args.submitted_after:
-            for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
-                try:
-                    submitted_after = datetime.strptime(args.submitted_after, fmt)
-                    break
-                except ValueError:
-                    pass
-            if submitted_after is None:
-                sys.exit(f"Cannot parse --submitted-after: {args.submitted_after!r}  "
-                         "(expected 'YYYY-MM-DD HH:MM:SS' or 'YYYY-MM-DD')")
-            logger.info("fetch-only: limiting to jobs submitted after %s", submitted_after)
-
-        async def _fetch_only():
-            async with NECISBrowser(cfg) as browser:
-                files = await fetch_ready_downloads(
-                    browser,
-                    out_dir=zip_dir,
-                    poll_interval=args.poll_interval,
-                    max_wait=args.max_wait,
-                    submitted_after=submitted_after,
-                )
-                if args.organize and files:
-                    organized = process_continuous_downloads(
-                        zip_dir, cont_root, move=True, delete_zip=True)
-                    logger.info("Organized %d file(s) → %s", len(organized), cont_root)
-                return files
-        asyncio.run(_fetch_only())
-        return
-
-    if stations is None:
-        # Single request for all stations currently on the NECIS page
-        batches       = [None]
-        total_batches = 1
-    else:
-        batch_size    = args.batch_size or len(stations)
-        batches       = [stations[i:i+batch_size]
-                         for i in range(0, len(stations), batch_size)]
-        total_batches = len(batches)
-
-    day = start
-    while day <= end:
-        logger.info("=" * 60)
-        if total_batches == 1 and batches[0] is None:
-            logger.info("Processing %s  (1 request, all NECIS stations)", day)
+    days = [start + timedelta(days=i) for i in range((end - start).days + 1)]
+    results = dataselect.fetch_days(days, cont_root, staging, stations=stations, groups=groups,
+                                    components=components, network=args.network)
+    for d, r in zip(days, results):
+        if r["complete"]:
+            logger.info("[%s] Day complete — %d miniSEED file(s) organized", d, r["files"])
         else:
-            logger.info("Processing %s  (%d batch(es))", day, total_batches)
+            logger.error("[%s] Day NOT complete: %s", d, r["error"])
+    return 0 if results and all(r["complete"] for r in results) and len(results) == len(days) else 1
 
-        async def run_one_day(day=day):
-            total_organized = 0
-            async with NECISBrowser(cfg) as browser:   # one login per day
-                for b_idx, sta_batch in enumerate(batches, 1):
-                    batch_label = ",".join(sta_batch) if sta_batch is not None else "ALL stations"
-                    logger.info("[%s] batch %d/%d: %s",
-                                day, b_idx, total_batches, batch_label)
-                    submitted_after = datetime.now()
-                    ok = await request_day(browser, day, sta_batch, components)
-                    if not ok:
-                        logger.warning("[%s] batch %d request failed — skipping",
-                                       day, b_idx)
-                        continue
-                    files = await fetch_ready_downloads(
-                        browser,
-                        out_dir=zip_dir,
-                        poll_interval=args.poll_interval,
-                        max_wait=args.max_wait,
-                        submitted_after=submitted_after,
-                    )
-                    if args.organize and files:
-                        organized = process_continuous_downloads(
-                            zip_dir, cont_root, move=True, delete_zip=True)
-                        total_organized += len(organized)
-                        logger.info("[%s] batch %d/%d organized %d file(s) → %s",
-                                    day, b_idx, total_batches,
-                                    len(organized), cont_root)
-            return total_organized
 
-        total = asyncio.run(run_one_day())
-        logger.info("[%s] Day complete — %d miniSEED file(s) organized", day, total)
-
-        day += timedelta(days=1)
+def main():
+    args = _parse_args()
+    if args.source == "kigam":
+        sys.exit(_main_kigam(args))
+    sys.exit(_main_necis(args))
 
 
 if __name__ == "__main__":

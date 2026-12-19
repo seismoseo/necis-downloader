@@ -2,7 +2,7 @@
 
 Automated download of Korean permanent-network seismic waveforms: the KS network from the
 [KMA NECIS portal](https://necis.kma.go.kr) (National Earthquake Comprehensive
-Information System, Python + Playwright) and the KG network from
+Information System: continuous data by its download API, event data with Python + Playwright) and the KG network from
 [KIGAM Quake](https://quake.kigam.re.kr) (FDSN web services).
 
 > **Status**
@@ -13,27 +13,31 @@ Information System, Python + Playwright) and the KG network from
 
 ## Overview
 
-NECIS does not provide a direct download API. Instead, it serves a JavaScript
-SPA where users submit a download job, wait for the server to package the data,
-and then retrieve it from a history page. This tool automates that workflow:
+**Continuous waveforms (KS).** Since 2026-12-10 NECIS serves continuous data through a download
+API on its 연속파형자료 page (it replaced the old request queue and FTP packages). Each account has
+a personal key; the service answers ZIPs of whole-day miniSEED files and allows 15 GB per account
+per day. `download_continuous.py` uses it directly — no browser:
 
-1. **Submit** a download request via Playwright browser automation
-2. **Poll** the history JSON API until the zip is ready (~10–30 min for full day)
-3. **Download** the zip via HTTP (session cookies, with resume on connection drops)
-4. **Organize** miniSEED files into a `YYYY/STA/` directory tree
+1. **Request** one UTC day in station batches (first-letter patterns `A*` … `Z*`, so new stations
+   are included), sensor groups HG, HH and EL
+2. **Stage** each batch's ZIP until every batch of the day has arrived
+3. **Organize** the miniSEED files into a `YYYY/STA/` tree — only for a complete day, so a day
+   stopped by the daily limit or a network error never looks archived; the next run requests only
+   its missing batches
 
-Supports both **continuous** (daily archive) and **event-based** waveform downloads
-for the KMA KS-network (404 stations). The KIGAM KG-network (61 operating stations) is
-fetched from KIGAM Quake's FDSN services with `--source kigam` in the same two CLIs, into the
-same file layouts — see [KG network (KIGAM Quake)](#kg-network-kigam-quake).
+**Event waveforms (KS)** still go through the NECIS web pages (Python + Playwright). The KIGAM
+KG network (61 operating stations) is fetched from KIGAM Quake's FDSN services with
+`--source kigam` in the same two CLIs, into the same file layouts — see
+[KG network (KIGAM Quake)](#kg-network-kigam-quake).
 
 ---
 
 ## Requirements
 
 - Python ≥ 3.9
-- Chromium — installed automatically via `playwright install chromium`
-- Active [KMA NECIS](https://necis.kma.go.kr) account (KS network)
+- Active [KMA NECIS](https://necis.kma.go.kr) account; for continuous data its API key
+  (shown on 지진자료 → 연속파형자료 after login, field "인증키")
+- For event waveforms: Chromium — installed via `playwright install chromium`
 - For the KG network: a Geo Big Data Open Platform open-API key registered for your IP address
   (KIGAM Quake data service), and `mseed2sac` for event SAC output
 
@@ -46,63 +50,39 @@ git clone <repository-url>
 cd necis-downloader
 
 pip install -r requirements_necis.txt
-playwright install chromium
+playwright install chromium          # event waveforms only
 
 cp .env.example .env
-# Edit .env — set NECIS_USER and NECIS_PASS
+# Edit .env — set NECIS_API_KEY (continuous) and NECIS_USER / NECIS_PASS (events)
 ```
 
 ---
 
 ## Quick Start
 
-### All stations, one day (default — same as daily cron)
+### All stations, one day (same as the daily cron)
 
 ```bash
-python download_continuous.py \
-    --date 2026-01-15 \
-    --channels HHZ,HHN,HHE \
-    --continuous-dir /data/necis/continuous
+python download_continuous.py --date 2026-01-15 --continuous-dir /data/necis/continuous
 ```
 
-Submits a single request for all 404 KS stations. The server packages one large
-zip (~10 GB); the download resumes automatically if the connection drops.
+A whole KS day is ~1,600 files (~12 GB) and takes ~30 min.
 
 ### Specific stations
 
 ```bash
-python download_continuous.py \
-    --date 2026-01-15 \
-    --stations ADOA,AGSA,ANDB \
-    --channels HHZ,HHN,HHE \
+python download_continuous.py --date 2026-01-15 --stations ADOA,AGSA,ANDB \
     --continuous-dir /data/necis/continuous
 ```
 
-### Date range (historical backfill)
+### Date range (history backfill)
 
 ```bash
-nohup ./archive_necis.sh 2026-01-01 2026-01-31 \
-    >> logs/archive_necis.log 2>&1 &
-tail -f logs/archive_necis.log
+nohup ./archive_necis.sh 2026-01-01 2026-01-31 >> logs/archive_necis.log 2>&1 &
 ```
 
-`archive_necis.sh` splits the request into batches of 2 stations to keep each
-zip small and reliable. Use this for bulk backfill; use `download_continuous.py`
-directly for day-by-day downloads.
-
-### Resume a failed download (without re-requesting)
-
-If the download failed mid-transfer and the job is still shown as complete in
-the NECIS history, use `--fetch-only` to skip the request step and resume:
-
-```bash
-python download_continuous.py \
-    --fetch-only \
-    --poll-interval 60 \
-    --max-wait 7200 \
-    --organize \
-    --continuous-dir /data/necis/continuous
-```
+Skips days already archived and stops at the first day NECIS refuses (the 15 GB daily limit holds
+~1.3 whole days, and the daily cron shares it); run it again the next day to continue.
 
 ### Daily cron job
 
@@ -112,10 +92,10 @@ crontab -e
 0 1 * * * /path/to/necis-downloader/run_daily.sh >> /var/log/necis.log 2>&1
 ```
 
-`run_daily.sh` downloads yesterday's data for all available NECIS stations
-using the single-request approach above. It holds `logs/necis_continuous.lock`
-while it runs, so a manual run and the cron job never request the same day twice
-(the cron job waits up to 6 h for the other run to finish).
+`run_daily.sh` fetches the first day missing from the archive, never one of the last two days (NECIS
+may not have them yet), so after an outage it catches up one day per run. It holds
+`logs/necis_continuous.lock` while it runs, so a manual run and the cron job never request the same
+day twice (the cron job waits up to 6 h for the other run to finish).
 
 ---
 
@@ -125,28 +105,32 @@ while it runs, so a manual run and the cron job never request the same day twice
 data/necis/continuous/
   2026/
     ADOA/
-      KS.ADOA.HHZ.2026.015.00.00.00   ← miniSEED, no file extension
-      KS.ADOA.HHN.2026.015.00.00.00
-      KS.ADOA.HHE.2026.015.00.00.00
-    AGSA/
-      KS.AGSA.HHZ.2026.015.00.00.00
+      KS.ADOA.HGZ.2026.015.00.00.00   ← miniSEED, no file extension
+      KS.ADOA.HGN.2026.015.00.00.00
+      KS.ADOA.HGE.2026.015.00.00.00
+    BAU/
+      KS.BAU.ELZ.2026.015.00.00.00
+      KS.BAU.ELZ.2026.015.08.13.48    ← a recording break starts a second file
       ...
+  RESP/                               ← instrument responses, if NECIS includes them
 ```
 
-Filename pattern: `NET.STA.CHA.YYYY.DDD.HH.MM.SS`
+Filename pattern: `NET.STA.CHA.YYYY.DDD.HH.MM.SS` (NECIS's own names; the files are byte-identical to
+those the old request queue delivered).
 
 ---
 
 ## Configuration
 
-Credentials are read from `.env` (copy `.env.example` → `.env`):
+Read from `.env` (copy `.env.example` → `.env`):
 
 | Variable | Required | Default | Description |
 |---|---|---|---|
-| `NECIS_USER` | ✅ | — | Login e-mail or username |
-| `NECIS_PASS` | ✅ | — | Password |
-| `NECIS_HEADLESS` | — | `1` | Set to `0` to watch the browser window |
-| `NECIS_DOWNLOAD_DIR` | — | `data/necis` | Intermediate zip/staging root |
+| `NECIS_API_KEY` | ✅ continuous | — | Personal key from the 연속파형자료 page |
+| `NECIS_USER` | ✅ events | — | Login e-mail or username |
+| `NECIS_PASS` | ✅ events | — | Password |
+| `NECIS_HEADLESS` | — | `1` | Set to `0` to watch the browser window (events) |
+| `NECIS_DOWNLOAD_DIR` | — | `data/necis` | Intermediate zip root (events) |
 
 Shell environment variables for `run_daily.sh` and `archive_necis.sh`:
 
@@ -158,30 +142,22 @@ Shell environment variables for `run_daily.sh` and `archive_necis.sh`:
 
 ## Channel Selection
 
-The NECIS form uses E/N/Z **component** checkboxes, not channel-prefix selectors.
-Requesting `HHZ,HHN,HHE` (the default) maps to components Z, N, E and the server
-automatically delivers whatever channel type each station has recorded —
-`HH*` (broadband), `HG*` (strong-motion), or `EL*` (low-frequency). All 100 Hz
-channels are retrieved in a single pass.
+`--sensor-groups` (default `HG,HH,EL`: strong-motion, broadband, low-frequency) and the components of
+`--channels` (by last letter; default Z, N, E) give the channel codes requested, e.g. `HGZ,HGN,HGE,…`.
+Each station returns the groups it records.
 
 ---
 
 ## How It Works
 
 ```
-download_continuous.py
-  └─ NECISBrowser (Playwright, headless Chromium)
-       ├─ Login
-       └─ For each day:
-            ├─ continuous.py: fill form, click "다운로드 요청" → job queued
-            ├─ fetch_downloads.py: poll requestFilesHisAjax.do until status="C"
-            │    └─ requests.Session (with Playwright cookies):
-            │         stream-GET zip, resume via HTTP Range on connection drops
-            └─ utils.py: extract zip → organize into YYYY/STA/
+download_continuous.py  (--source necis, the default)
+  └─ necis/dataselect.py, for each day:
+       ├─ for each station batch (A* … Z*, or --stations in URL-sized batches):
+       │    ├─ GET …/fdsnws/dataselect/1/checkQuota.do   → {"status": "OK"} or a refusal
+       │    └─ GET …/fdsnws/dataselect/1/query.do        → ZIP (204 = no data), into staging
+       └─ all batches in: extract → organize into YYYY/STA/ → remove the staging folder
 ```
-
-The `submitted_after` timestamp filters the history API to the newly submitted
-job, avoiding accidental re-downloads of old queued jobs.
 
 ---
 
@@ -190,18 +166,17 @@ job, avoiding accidental re-downloads of old queued jobs.
 ```
 --date YYYY-MM-DD       Single day (overrides --start/--end)
 --start / --end         Date range (default: yesterday)
---stations STA1,STA2    Station codes; omit to request all NECIS stations
---station-csv PATH      Load station list from CSV (must be set explicitly)
---network KS            Filter station CSV to network (default: KS)
---channels HHZ,HHN,HHE Channel codes (default: HHZ,HHN,HHE)
---batch-size N          Max stations per request (default: all at once)
+--stations STA1,STA2    Station codes; omit to request every station
+--station-csv PATH      Load station list from CSV
+--network KS            Network (default: KS)
+--channels HHZ,HHN,HHE  Components, by last letter (default: Z, N, E)
+--sensor-groups HG,HH,EL  Sensor groups (default: HG,HH,EL)
 --continuous-dir PATH   Organized output root
---poll-interval SEC     Seconds between polls (default: 30)
---max-wait SEC          Max wait for server (default: 600)
---fetch-only            Skip request; download already-queued files
---no-fetch              Submit only; skip polling/download
---no-organize           Download only; skip zip extraction
+--staging-dir PATH      Where a day's batches wait (default: <continuous-dir>/../continuous_staging)
 ```
+
+The request-queue options of earlier versions (`--fetch`, `--fetch-only`, `--poll-interval`,
+`--max-wait`, `--batch-size`, …) are accepted and ignored.
 
 ---
 
@@ -371,8 +346,9 @@ necis-downloader/
 │   ├── __init__.py           Public API surface
 │   ├── config.py             NECISConfig — credentials and paths
 │   ├── browser.py            Playwright browser client (login, navigation)
-│   ├── continuous.py         Continuous waveform request submission
-│   ├── fetch_downloads.py    History API polling + HTTP download (with resume)
+│   ├── dataselect.py         Continuous waveforms through NECIS's download API (since 2026-12-10)
+│   ├── continuous.py         Request page NECIS removed on 2026-12-10 (no longer used)
+│   ├── fetch_downloads.py    History API polling + HTTP download (event waveforms)
 │   ├── utils.py              Zip extraction, miniSEED organization
 │   ├── events.py             Event waveform pipeline
 │   └── kigam.py              KIGAM Quake (KG) client, continuous and event download
@@ -380,8 +356,8 @@ necis-downloader/
 ├── download_events.py        CLI: event waveforms (--source necis | kigam | both)
 ├── fetch_event_catalog.py    The NECIS event list (1978 onward) as one CSV
 ├── discover_necis.py         Browser inspection / API capture tool
-├── archive_necis.sh          Batch archive script (date range, 2-station batches)
-├── run_daily.sh              Cron wrapper (all stations, yesterday's data, 01:00 KST)
+├── archive_necis.sh          History backfill for a date range (skips archived days)
+├── run_daily.sh              Cron wrapper (first missing day, all stations, 01:00 KST)
 ├── run_daily_kigam.sh        Cron wrapper for KG (every missing day, 08:00 KST)
 ├── 01.Test_pipeline.ipynb    Interactive test notebook
 ├── requirements_necis.txt    Python dependencies
@@ -395,21 +371,12 @@ necis-downloader/
 
 ## Limitations
 
-- **Daily quota:** NECIS enforces ~10 GB/day (and ~30 GB over any 3-day window).
-  One full day of all 404 KS stations ≈ 9.5–10.7 GB, consuming the entire daily
-  allowance. Plan archive work accordingly (~1 calendar day per real day).
-- **Server throughput:** The NECIS FTP server delivers at ~0.5 MB/s and
-  frequently drops connections mid-transfer. The downloader resumes via HTTP
-  Range requests; expect 6–12 hours to download a full day of all-station data.
-- **NECIS page bug (since 2026-10-28):** after the 20-sps option was removed, the
-  continuous page's 전체다운로드 (download all) sends an empty sample-rate field and
-  NECIS refuses the request ("다운받을 수 있는 파일이 없습니다"). Since 1.1.1 the
-  downloader works around it, and counts a request as submitted only when NECIS
-  replies that it was accepted.
-- **Stuck "processing" status:** NECIS has left a finished package at 처리중
-  (processing) for hours. While a request is processing, the downloader also looks
-  for its finished package on the public file list (finished = the zip's end
-  record is present) and downloads it.
+- **Daily limit:** NECIS allows 15 GB per account per day; a whole KS day is ~12 GB, so about
+  1.3 days fit in a day, and the daily cron and any backfill share the allowance. A day stopped by
+  the limit keeps its finished batches and continues on the next run.
+- **Speed:** ~8 MB/s from moho (2026-12); a whole KS day takes ~30 min.
+- **Versions up to 1.1.1** used the continuous request page NECIS removed on 2026-12-10; they no
+  longer download continuous data. Event downloads are unaffected.
 - Requires an active NECIS account (KMA employee or registered researcher).
 - **KIGAM:** the key works only from its registered IP addresses (use `KIGAM_SSH_TUNNEL`
   or `KIGAM_PROXY` elsewhere). Data appear about three days late. Eight concurrent

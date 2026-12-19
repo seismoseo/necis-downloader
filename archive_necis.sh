@@ -1,76 +1,53 @@
 #!/bin/bash
-# archive_necis.sh  — Download all KS-network continuous waveforms from NECIS.
+# archive_necis.sh — KS continuous waveforms from NECIS for a range of days (history backfill).
 #
-# Batches stations (2/request) to stay under the NECIS 40 MB per-request limit.
-# One browser login per calendar day; all station batches share that session.
+# One whole day per download_continuous.py call (NECIS's download API, necis/dataselect.py). Days that
+# already have at least MIN_FILES files in the archive are skipped. NECIS allows 15 GB per account per
+# day (a whole KS day is ~12 GB), and this allowance is shared with the 01:00 cron (run_daily.sh), so a
+# range stops at the first day NECIS refuses; run the script again the next day and it continues where
+# it stopped (the finished station batches of an interrupted day are kept and not requested again).
 #
 # Usage:
-#   nohup ./archive_necis.sh >> logs/archive_necis.log 2>&1 &          # 2026-01-01 → yesterday
-#   nohup ./archive_necis.sh 2026-01-01 2026-03-31 >> logs/... 2>&1 &  # custom range
-#   tail -f logs/archive_necis.log                                       # monitor
+#   nohup ./archive_necis.sh 2026-01-01 2026-01-31 >> logs/archive_necis.log 2>&1 &
+#   tail -f logs/archive_necis.log
 #
 # Env overrides:
-#   CONTINUOUS_DIR   output root          (default: …/data/necis/continuous)
-#   BATCH_SIZE       stations per request (default: 2)
-#                    2 stations × 3 components ≈ 36 MB zip, just under the 40 MB cap
-#                    For Z-only downloads (--channels HHZ) you can raise this to 6
-#   STATION_CSV      path to KP_station_list.csv
-#   NECIS_USER / NECIS_PASS  loaded from .env if present
-#
-# Estimated runtime (406 KS stations, 3 components, BATCH_SIZE=2):
-#   ~203 batches/day × ~4 min/batch ≈ 13 h per calendar day of data
-#   Full year (365 days) ≈ 50 days wall time — run in tmux/screen or with nohup.
+#   CONTINUOUS_DIR   output root (default: …/data/necis/continuous)
+#   MIN_FILES        a day with at least this many files counts as archived (default 1000)
+#   NECIS_API_KEY    loaded from .env
 
 set -uo pipefail
 cd "$(dirname "$0")"
 # shellcheck disable=SC1091
 source .env 2>/dev/null || true
 
-START="${1:-2026-01-01}"
-END="${2:-$(date -d "yesterday" +%Y-%m-%d)}"
+START="${1:?usage: archive_necis.sh START END (YYYY-MM-DD)}"
+END="${2:?usage: archive_necis.sh START END (YYYY-MM-DD)}"
 CONTINUOUS_DIR="${CONTINUOUS_DIR:-/home/msseo/works/Claude/data/necis/continuous}"
-STATION_CSV="${STATION_CSV:-/home/msseo/works/SGTL-SKP-workspace/meta/KP_station_list.csv}"
-BATCH_SIZE="${BATCH_SIZE:-2}"
-CHANNELS="${CHANNELS:-HHZ,HHN,HHE}"
-POLL_INTERVAL=30
-MAX_WAIT=600
+MIN_FILES="${MIN_FILES:-1000}"
+PYTHON=/home/msseo/miniforge3/envs/pipeline/bin/python
 
 mkdir -p logs
 log() { echo "$(date '+%Y-%m-%d %H:%M:%S') $*"; }
 
-[[ -f "$STATION_CSV" ]] || { echo "ERROR: Station CSV not found: $STATION_CSV" >&2; exit 1; }
+# The same lock as run_daily.sh: never two NECIS continuous downloads at once.
+exec 9>logs/necis_continuous.lock
+flock -n 9 || { log "Another NECIS continuous download holds logs/necis_continuous.lock — not starting"; exit 1; }
 
-# Print estimated runtime before starting
-python3 - "$START" "$END" "$BATCH_SIZE" <<'PYEOF'
-import sys
-from datetime import date
-start = date.fromisoformat(sys.argv[1])
-end   = date.fromisoformat(sys.argv[2])
-bsz   = int(sys.argv[3])
-days  = (end - start).days + 1
-bpd   = -(-404 // bsz)   # ceiling division (404 KS stations)
-total = days * bpd
-h, m  = divmod(total * 4, 60)
-print(f"Archive : {start} → {end}  |  {days} day(s)  |  ~{bpd} batches/day")
-print(f"Est.    : {total} requests × ~4 min ≈ {h}h {m}min wall time")
-PYEOF
-
-log "Starting  : $START → $END"
-log "Output    : $CONTINUOUS_DIR"
-log "Channels  : $CHANNELS"
-log "Batch size: $BATCH_SIZE stations/request"
-
-python download_continuous.py \
-    --start          "$START" \
-    --end            "$END" \
-    --station-csv    "$STATION_CSV" \
-    --network        "KS" \
-    --channels       "$CHANNELS" \
-    --batch-size     "$BATCH_SIZE" \
-    --fetch \
-    --poll-interval  "$POLL_INTERVAL" \
-    --max-wait       "$MAX_WAIT" \
-    --organize \
-    --continuous-dir "$CONTINUOUS_DIR"
-
-log "Complete  : $START → $END"
+log "Archive range $START → $END → $CONTINUOUS_DIR"
+DAY="$START"
+while [[ ! "$DAY" > "$END" ]]; do
+    YEAR=$(date -d "$DAY" +%Y); DOY=$(date -d "$DAY" +%j)
+    N=$(compgen -G "$CONTINUOUS_DIR/$YEAR/*/*.$YEAR.$DOY.*" | wc -l)
+    if (( N >= MIN_FILES )); then
+        log "$DAY already archived ($N files) — skipping"
+    else
+        log "$DAY: downloading ($N files so far)"
+        if ! "$PYTHON" download_continuous.py --date "$DAY" --continuous-dir "$CONTINUOUS_DIR"; then
+            log "$DAY not complete (daily allowance used, or an error above) — stopping; run again to continue"
+            exit 1
+        fi
+    fi
+    DAY=$(date -d "$DAY + 1 day" +%Y-%m-%d)
+done
+log "Archive range complete: $START → $END"

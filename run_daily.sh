@@ -8,21 +8,17 @@
 # The 2-day minimum lag is always respected: data for the most recent 2 days
 # is not requested because NECIS may not have finished archiving it yet.
 #
-# Single-request approach: NECIS packages all ~404 KS stations into a split
-# ZIP archive (.z01 + .zip) for large requests (~10 GB).  fetch_downloads.py
-# detects the empty downloadPath, browses the FTP HTTP directory to find both
-# parts, downloads them, and extracts with bsdtar.
-#
-# Session resilience: fetch_downloads.py navigates the browser to the history
-# page every 5 polls to keep the NECIS session alive, and re-authenticates
-# automatically if a 403 is returned despite that.
+# Since 2026-12-10 NECIS serves continuous data through its download API (necis/dataselect.py):
+# a whole KS day (HG, HH, EL; ~1,600 files, ~12 GB) arrives in first-letter station batches and goes
+# into the archive only when every batch is in, so a day stopped by the 15 GB/day limit or a network
+# error is never mistaken for a complete one; the next run requests only its missing batches.
 #
 # Cron entry (1 AM KST every day):
 #   0 1 * * * /home/msseo/works/Claude/run_daily.sh >> /home/msseo/works/Claude/logs/necis.log 2>&1
 #
 # Env overrides (set in .env or shell):
 #   CONTINUOUS_DIR   organized output root (default: data/necis/continuous)
-#   NECIS_USER / NECIS_PASS
+#   NECIS_API_KEY    personal key from NECIS's 연속파형자료 page (required)
 
 set -uo pipefail
 cd "$(dirname "$0")"
@@ -95,11 +91,6 @@ fi
 
 "$PYTHON" download_continuous.py \
     --date           "$DATE" \
-    --channels       HHZ,HHN,HHE \
-    --fetch \
-    --poll-interval  60 \
-    --max-wait       7200 \
-    --organize \
     --continuous-dir "$CONTINUOUS_DIR"
 
 echo "=== $(date '+%Y-%m-%d %H:%M:%S') Done ==="
